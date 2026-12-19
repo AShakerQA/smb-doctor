@@ -1,0 +1,35 @@
+name: Windows module checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run mocked tests
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -ErrorAction Stop
+          Import-Module Pester -RequiredVersion 5.7.1 -Force -ErrorAction Stop
+          Invoke-Pester -CI
+      - name: Package and smoke-test offline import
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = ./scripts/New-OfflinePackage.ps1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath ./dist/smoke
+          Import-Module ./dist/smoke/SmbDoctor/SmbDoctor.psd1 -ErrorAction Stop
+          Get-Command Invoke-SmbDoctor -ErrorAction Stop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SmbDoctor-${{ matrix.shell }}
+          path: dist/*.zip

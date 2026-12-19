@@ -1,0 +1,5 @@
+/dist/
+/smb-doctor-results/
+/smb-doctor-*.html
+/smb-doctor-*.json
+/testResults.xml
