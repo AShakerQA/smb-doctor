@@ -1,0 +1,40 @@
+name: Windows module checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run mocked tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $archive = Join-Path $env:RUNNER_TEMP 'Pester-5.7.1.zip'
+          $module = Join-Path $env:RUNNER_TEMP 'Pester-5.7.1'
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://www.powershellgallery.com/api/v2/package/Pester/5.7.1' -OutFile $archive -TimeoutSec 60
+          Expand-Archive -LiteralPath $archive -DestinationPath $module
+          Import-Module (Join-Path $module 'Pester.psd1') -Force
+          Invoke-Pester -CI
+      - name: Package and smoke-test offline import
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = ./scripts/New-OfflinePackage.ps1
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath ./dist/smoke
+          Import-Module ./dist/smoke/SmbDoctor/SmbDoctor.psd1 -ErrorAction Stop
+          Get-Command Invoke-SmbDoctor -ErrorAction Stop
+      - uses: actions/upload-artifact@v6
+        with:
+          name: SmbDoctor-${{ matrix.shell }}
+          path: dist/*.zip
