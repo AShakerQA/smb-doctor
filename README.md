@@ -24,7 +24,7 @@ Omit `-Folder` to list the share root. With `-Folder`, SMB session setup targets
 | SMB | PowerShell opened the share root. Windows can surface errors for both session setup and accessing the root at this step. SMB uses the original FQDN, so its selected address may differ from the TCP probe. |
 | Folder or share | The command could enumerate the requested directory, even if it is empty. There are no file reads, writes, or content comparisons. |
 
-The command prints a summary and returns one structured PowerShell object. With `-OutputDirectory`, each run writes a unique local JSON and HTML report. Add `-Redact` before sharing results to remove hostnames, paths, addresses, and account names from report fields. The output directory path remains visible on the local console.
+The command prints a summary and returns one structured PowerShell object. With `-OutputDirectory`, each run writes a unique JSON and HTML report. Relative paths resolve from your current PowerShell location. SMB failures include the error category, HRESULT, and Win32 code when available. Add `-Redact` before sharing results to remove hostnames, paths, addresses, and account names from report fields. The output directory path remains visible on the local console.
 
 Verify ADF separately through the configured File System linked service and SHIR. Verify Logic Apps through the actual File System connector and its configured gateway, if applicable. Each result describes the environment and identity that performed it.
 

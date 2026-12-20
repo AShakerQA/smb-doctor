@@ -14,7 +14,7 @@ Describe 'Invoke-SmbDoctor' {
         Mock Get-TargetSmbMappings -ModuleName SmbDoctor {}
         Mock New-PSDrive -ModuleName SmbDoctor {}
         Mock Remove-PSDrive -ModuleName SmbDoctor {}
-        Mock Invoke-PathListing -ModuleName SmbDoctor {}
+        Mock Invoke-PathListing -ModuleName SmbDoctor { $true }
         $target = @{ NasHost = 'nas.example.test'; Share = 'transfers'; Folder = 'inbound\team' }
     }
 
@@ -107,5 +107,50 @@ Describe 'Invoke-SmbDoctor' {
         ($json | ConvertFrom-Json).checks.stage -join ',' | Should -Be ($result.checks.stage -join ',')
         $html | Should -Match '<td>Folder</td><td>Pass</td>'
         ($html + $json) | Should -Not -Match 'nas\.example\.test|192\.0\.2\.10|operator|inbound'
+    }
+}
+
+Describe 'Listing and report regressions' {
+    It 'rejects a regular file and accepts an empty directory' {
+        $file = New-Item -Path (Join-Path $TestDrive 'file.txt') -ItemType File
+        $folder = New-Item -Path (Join-Path $TestDrive 'empty') -ItemType Directory
+        $module = Get-Module SmbDoctor
+        (& $module { param($path) Get-DirectoryCheck Folder $path } $file.FullName).code | Should -Be 'NotDirectory'
+        (& $module { param($path) Get-DirectoryCheck Folder $path } $folder.FullName).status | Should -Be 'Pass'
+    }
+}
+
+Describe 'Report and SMB errors' {
+    BeforeEach {
+        Mock Assert-Windows -ModuleName SmbDoctor {}
+        Mock Get-ProcessIdentity -ModuleName SmbDoctor { 'EXAMPLE\operator' }
+        Mock Resolve-NasAddress -ModuleName SmbDoctor { [ipaddress]'192.0.2.10' }
+        Mock Test-NasTcp -ModuleName SmbDoctor { $true }
+    }
+
+    It 'resolves relative output paths from the current PowerShell location' {
+        Mock New-PSDrive -ModuleName SmbDoctor { throw 'Fixture failure' }
+        Push-Location $TestDrive
+        try {
+            Invoke-SmbDoctor -NasHost 'nas.example.test' -Share transfers -OutputDirectory './reports' | Out-Null
+            @(Get-ChildItem -LiteralPath (Join-Path $TestDrive 'reports')).Count | Should -Be 2
+        } finally { Pop-Location }
+    }
+
+    It 'reports numeric SMB errors without including the raw exception message' {
+        Mock New-PSDrive -ModuleName SmbDoctor {
+            throw [IO.IOException]::new('fixture-private-message', [ComponentModel.Win32Exception]::new(1219))
+        }
+        $result = Invoke-SmbDoctor -NasHost 'nas.example.test' -Share transfers -Redact -OutputDirectory $TestDrive
+        $smb = $result.checks[2]
+        $smb.status | Should -Be 'Inconclusive'
+        $smb.code | Should -Be 'CredentialConflict'
+        $smb.error.nativeErrorCode | Should -Be 1219
+        $smb.error.hresult | Should -Match '^0x[0-9A-F]{8}$'
+        $html = Get-Content (Join-Path $TestDrive "smb-doctor-$($result.runId).html") -Raw
+        $json = Get-Content (Join-Path $TestDrive "smb-doctor-$($result.runId).json") -Raw
+        $html | Should -Match 'Win32 1219'
+        ($json | ConvertFrom-Json).checks[2].error.nativeErrorCode | Should -Be 1219
+        ($html + $json) | Should -Not -Match 'fixture-private-message'
     }
 }

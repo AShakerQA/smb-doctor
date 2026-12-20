@@ -35,44 +35,72 @@ function Assert-SmbTarget {
 }
 
 function New-CheckResult {
-    param($Stage, $Status, $Code, $Detail, [long]$ElapsedMs = 0)
+    param($Stage, $Status, $Code, $Detail, [long]$ElapsedMs = 0, $Failure)
     [pscustomobject][ordered]@{
         stage = $Stage
         status = $Status
         code = $Code
         detail = $Detail
         elapsedMs = $ElapsedMs
+        error = $Failure
     }
 }
 
 function Get-SmbFailure {
     param([System.Management.Automation.ErrorRecord]$Record)
 
-    if ($Record.CategoryInfo.Category -eq 'ObjectNotFound') { $fallback = 'NotFound' }
-    elseif ($Record.CategoryInfo.Category -in @('PermissionDenied', 'SecurityError')) { $fallback = 'AccessDenied' }
-    else { $fallback = 'SmbError' }
-
-    $errorObject = $Record.Exception
-    while ($errorObject) {
-        $code = $null
-        if ($errorObject -is [ComponentModel.Win32Exception]) {
-            $code = $errorObject.NativeErrorCode
-        } elseif ($errorObject -is [IO.IOException] -or $errorObject -is [UnauthorizedAccessException]) {
-            $code = $errorObject.HResult -band 0xffff
-        }
-        switch ($code) {
-            1219 { return 'CredentialConflict' }
-            1326 { return 'LogonFailure' }
-            86 { return 'LogonFailure' }
-            5 { return 'AccessDenied' }
-            2 { return 'NotFound' }
-            3 { return 'NotFound' }
-            53 { return 'NetworkPathNotFound' }
-            67 { return 'ShareNotFound' }
-        }
-        $errorObject = $errorObject.InnerException
+    $category = [string]$Record.CategoryInfo.Category
+    $codes = @{
+        1219 = 'CredentialConflict'
+        1326 = 'LogonFailure'
+        86   = 'LogonFailure'
+        5    = 'AccessDenied'
+        2    = 'NotFound'
+        3    = 'NotFound'
+        53   = 'NetworkPathNotFound'
+        67   = 'ShareNotFound'
     }
-    return $fallback
+    $exception = $Record.Exception
+    $native = $null
+    $hresult = $exception.HResult
+    while ($exception) {
+        if ($exception -is [ComponentModel.Win32Exception]) {
+            $native = $exception.NativeErrorCode
+            $hresult = $exception.HResult
+            break
+        }
+        $value = $exception.HResult
+        if ($null -eq $native -and (($value -shr 16) -band 0xffff) -eq 0x8007) {
+            $native = $value -band 0xffff
+            $hresult = $value
+        }
+        $exception = $exception.InnerException
+    }
+
+    $code = if ($null -ne $native -and $codes.ContainsKey($native)) {
+        $codes[$native]
+    } elseif ($category -eq 'ObjectNotFound') { 'NotFound' }
+    elseif ($category -in @('PermissionDenied', 'SecurityError')) { 'AccessDenied' }
+    else { 'SmbError' }
+
+    [pscustomobject]@{
+        code = $code
+        category = $category
+        nativeErrorCode = $native
+        hresult = '0x{0:X8}' -f $hresult
+    }
+}
+
+function Format-CheckDetail {
+    param($Check)
+    if (!$Check.error) { return $Check.detail }
+
+    $errorInfo = $Check.error
+    $diagnostic = "$($errorInfo.category), HRESULT $($errorInfo.hresult)"
+    if ($null -ne $errorInfo.nativeErrorCode) {
+        $diagnostic += ", Win32 $($errorInfo.nativeErrorCode)"
+    }
+    "$($Check.detail) [$diagnostic]"
 }
 
 function Resolve-NasAddress {
@@ -113,24 +141,34 @@ function Get-TargetSmbMappings {
 
 function Invoke-PathListing {
     param([string]$Path)
+    if (!(Get-Item -LiteralPath $Path -Force -ErrorAction Stop).PSIsContainer) { return $false }
     Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop |
         Select-Object -First 1 | Out-Null
+    return $true
 }
 
 function Get-DirectoryCheck {
     param($Stage, $Path)
     $timer = [Diagnostics.Stopwatch]::StartNew()
     try {
-        Invoke-PathListing -Path $Path
+        if (!(Invoke-PathListing -Path $Path)) {
+            return New-CheckResult $Stage Fail NotDirectory 'The path points to a file.' $timer.ElapsedMilliseconds
+        }
         New-CheckResult $Stage Pass Listed 'Directory enumeration succeeded. No names were recorded.' $timer.ElapsedMilliseconds
     } catch {
-        New-CheckResult $Stage Fail (Get-SmbFailure $_) 'Directory enumeration failed.' $timer.ElapsedMilliseconds
+        $failure = Get-SmbFailure $_
+        New-CheckResult $Stage Fail $failure.code 'Directory enumeration failed.' $timer.ElapsedMilliseconds $failure
     }
 }
 
 function Write-SmbReport {
     param($Report, [string]$OutputDirectory)
-    $directory = [IO.Directory]::CreateDirectory($OutputDirectory)
+    $provider = $null
+    $drive = $null
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $OutputDirectory, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw 'OutputDirectory must be a filesystem path.' }
+    $directory = [IO.Directory]::CreateDirectory($path)
     $stem = 'smb-doctor-' + $Report.runId
 
     $jsonPath = Join-Path $directory.FullName ($stem + '.json')
@@ -142,7 +180,7 @@ function Write-SmbReport {
         '<dt>' + [Net.WebUtility]::HtmlEncode($name) + '</dt><dd>' + [Net.WebUtility]::HtmlEncode([string]$Report[$name]) + '</dd>'
     }
     $rows = foreach ($check in $Report.checks) {
-        $cells = foreach ($value in $check.stage, $check.status, $check.code, $check.detail, $check.elapsedMs) {
+        $cells = foreach ($value in $check.stage, $check.status, $check.code, (Format-CheckDetail $check), $check.elapsedMs) {
             '<td>' + [Net.WebUtility]::HtmlEncode([string]$value) + '</td>'
         }
         '<tr>' + ($cells -join '') + '</tr>'
@@ -273,9 +311,9 @@ function Invoke-SmbDoctor {
                 }
             }
         } catch {
-            $code = Get-SmbFailure $_
-            $status = if ($code -eq 'CredentialConflict') { 'Inconclusive' } else { 'Fail' }
-            $checks.Add((New-CheckResult Smb $status $code 'Could not open the SMB share with the selected credential mode.' $timer.ElapsedMilliseconds))
+            $failure = Get-SmbFailure $_
+            $status = if ($failure.code -eq 'CredentialConflict') { 'Inconclusive' } else { 'Fail' }
+            $checks.Add((New-CheckResult Smb $status $failure.code 'Could not open the SMB share with the selected credential mode.' $timer.ElapsedMilliseconds $failure))
         } finally {
             if ($created) {
                 try { Remove-PSDrive -Name $driveName -ErrorAction Stop } catch {
@@ -311,7 +349,7 @@ function Invoke-SmbDoctor {
     }
 
     foreach ($check in $orderedChecks) {
-        Write-Host ('{0,-13} {1,-9} {2}' -f $check.status, $check.stage, $check.detail)
+        Write-Host ('{0,-13} {1,-9} {2}' -f $check.status, $check.stage, (Format-CheckDetail $check))
     }
     if ($OutputDirectory) { Write-SmbReport -Report $report -OutputDirectory $OutputDirectory }
     [pscustomobject]$report
